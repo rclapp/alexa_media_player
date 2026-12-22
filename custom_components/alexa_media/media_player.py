@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import subprocess
+import time
 from typing import Any, Optional
 import urllib.request
 
@@ -60,6 +61,7 @@ from . import (
 )
 from .alexa_media import AlexaMedia
 from .const import (
+    ATTR_SPEAKER_GROUP_MEMBERS,
     DEPENDENT_ALEXA_COMPONENTS,
     MIN_TIME_BETWEEN_FORCED_SCANS,
     MIN_TIME_BETWEEN_SCANS,
@@ -111,6 +113,11 @@ TRANSPORT_FEATURES: dict[str, MediaPlayerEntityFeature] = {
 }
 
 _LOGGER = logging.getLogger(__name__)
+
+# How long a volume set by Home Assistant is trusted over reports that
+# disagree with it. Amazon's push confirming a change can take several
+# seconds, and the push for an earlier change can arrive after a later one.
+PENDING_VOLUME_SECONDS = 10
 
 DEPENDENCIES = [ALEXA_DOMAIN]
 
@@ -296,6 +303,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._assumed_state = False
         self._capabilities = []
         self._cluster_members = []
+        self._removed = False
         self._locale = None
         # Media
         self._session = None
@@ -308,6 +316,10 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._media_player_state = None
         self._media_is_muted = False
         self._media_vol_level = None
+        # Last level taken from the account's device volumes
+        self._account_vol_level = None
+        self._pending_volume: float | None = None
+        self._pending_volume_until = 0.0
         self._previous_volume = None
         self._saved_volume = None
         self._source = None
@@ -379,6 +391,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         coordinator = account.get("coordinator") if account is not None else None
         if coordinator:
             coordinator.async_add_listener(self.update)
+        # Groups added before this speaker left it out of their speaker list.
+        self._update_parent_groups()
 
     async def async_will_remove_from_hass(self):
         """Prepare to remove entity."""
@@ -391,6 +405,31 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 coordinator.async_remove_listener(self.update)
             except AttributeError:
                 pass  # ignore missing listener
+        # A disabled or removed speaker must drop out of its groups' lists.
+        # Home Assistant keeps hass and entity_id set, so flag it first.
+        self._removed = True
+        self._update_parent_groups()
+
+    def _update_parent_groups(self) -> None:
+        """Rewrite the state of every group that contains this player."""
+        serial = getattr(self, "_device_serial_number", None)
+        if not self.hass or not serial:
+            return
+        if (account := self._account_record()) is None:
+            return
+        players = safe_get(account, ["entities", "media_player"], {})
+        seen = {serial}
+        pending = [serial]
+        # A pair inside a group lists its speakers in the group too.
+        for serial in pending:
+            for player in list(players.values()):
+                parent = player.device_serial_number
+                if parent in seen or serial not in player.cluster_members:
+                    continue
+                seen.add(parent)
+                pending.append(parent)
+                if player._is_listable():
+                    player.schedule_update_ha_state()
 
     async def _handle_event(self, event):
         # pylint: disable=too-many-branches,too-many-statements
@@ -741,6 +780,16 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     )
                     await self.async_update()
                     already_refreshed = True
+                elif "volumeSetting" in player_state and self._is_stale_volume(
+                    player_state["volumeSetting"] / 100
+                ):
+                    _LOGGER.debug(
+                        "%s: %s ignoring stale volume push %s, waiting for %s",
+                        hide_email(self._login.email),
+                        self.device_name,
+                        player_state["volumeSetting"],
+                        self._pending_volume,
+                    )
                 elif "volumeSetting" in player_state:
                     _LOGGER.debug(
                         "%s: %s volume updated: %s",
@@ -904,6 +953,22 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             self._capabilities = device["capabilities"]
             self._cluster_members = device["clusterMembers"]
             self._parent_clusters = device["parentClusters"]
+            # An idle Echo's now-playing state has no volume, so take it from
+            # the account's device volumes when the level is unknown or the
+            # read changed since the previous read. A first or unchanged read
+            # is older than a level a push, a session or Home Assistant set,
+            # so it is not applied over it.
+            if (speaker_volume := device.get("speaker_volume")) is not None:
+                level = speaker_volume / 100
+                if (
+                    self._media_vol_level is None
+                    or (
+                        self._account_vol_level is not None
+                        and level != self._account_vol_level
+                    )
+                ) and not self._is_stale_volume(level):
+                    self._media_vol_level = level
+                self._account_vol_level = level
             self._bluetooth_state = device.get("bluetooth_state", {})
             self._locale = device["locale"] if "locale" in device else "en-US"
             self._timezone = device["timeZoneId"] if "timeZoneId" in device else "UTC"
@@ -1281,9 +1346,27 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             self._media_is_muted = muted
         if volume is not None and isinstance(volume, (int, float)):
             if isinstance(volume, int) or volume > 1:
-                self._media_vol_level = volume / 100
+                level = volume / 100
             else:
-                self._media_vol_level = float(volume)
+                level = float(volume)
+            if not self._is_stale_volume(level):
+                self._media_vol_level = level
+
+    def _is_stale_volume(self, level: float) -> bool:
+        """Return whether a reported volume predates the last one we set.
+
+        After async_set_volume_level, reports that disagree with the level we
+        set are ignored until one confirms it or PENDING_VOLUME_SECONDS pass.
+        """
+        if self._pending_volume is None:
+            return False
+        if (
+            time.monotonic() >= self._pending_volume_until
+            or abs(level - self._pending_volume) < 0.005
+        ):
+            self._pending_volume = None
+            return False
+        return True
 
     @property
     def available(self):
@@ -1375,10 +1458,41 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 pending.extend((child, player) for child in player.cluster_members)
         return [group.entity_id, *members] if members else None
 
+    @property
+    def speaker_group_members(self) -> list[str] | None:
+        """Return every speaker in this speaker group or pair, playing or not.
+
+        Unlike group_members, which only lists a group while it plays or is
+        paused, this lists a group's speakers at all times, so automations can
+        act on each speaker of an idle group, for example to change their
+        volumes one by one. A stereo/subwoofer pair inside a group is listed
+        as its speakers, not as the pair. Speakers without an enabled entity
+        are left out.
+        """
+        if not self.hass or not self._cluster_members:
+            return None
+        account_data = get_account(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        )
+        players = safe_get(account_data, ["entities", "media_player"], {})
+        members: list[str] = []
+        visited = {self.device_serial_number}
+        pending = list(self._cluster_members)
+        # Nested pairs append their speakers while the list is being walked.
+        for serial in pending:
+            if serial in visited or not (player := players.get(serial)):
+                continue
+            visited.add(serial)
+            if player.cluster_members:
+                pending.extend(player.cluster_members)
+            elif player._is_listable():
+                members.append(player.entity_id)
+        return members or None
+
     def _is_listable(self) -> bool:
         """Return whether this player can appear in group_members."""
         # A disabled entity keeps its entity_id, so check hass and enabled too.
-        return bool(self.hass and self.enabled and self.entity_id)
+        return bool(self.hass and self.enabled and self.entity_id and not self._removed)
 
     def _is_active_group(self) -> bool:
         """Return whether this group can lead a group_members list."""
@@ -1704,6 +1818,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         else:
             await self.alexa_api.set_volume(volume)
         self._media_vol_level = volume
+        # Show the new level at once rather than after Amazon's push, and
+        # don't let a late report of an earlier level overwrite it.
+        self._pending_volume = volume
+        self._pending_volume_until = time.monotonic() + PENDING_VOLUME_SECONDS
+        if self.hass:
+            self.async_schedule_update_ha_state()
 
         # Let http2push update the new volume level
         if not is_http2_enabled(
@@ -2345,6 +2465,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         # join/unjoin, which Alexa groups cannot do, so report it here.
         if group_members := self.group_members:
             attr[ATTR_GROUP_MEMBERS] = group_members
+        if speaker_group_members := self.speaker_group_members:
+            attr[ATTR_SPEAKER_GROUP_MEMBERS] = speaker_group_members
         return attr
 
     @property
