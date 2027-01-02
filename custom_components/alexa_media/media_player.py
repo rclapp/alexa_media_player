@@ -512,6 +512,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
 
     async def async_added_to_hass(self):
         """Perform tasks after loading."""
+        # Changing the entity ID removes this same object and adds it again.
+        self._removed = False
         # Register event handler on bus
         await self.refresh(self._device)
         self._listener = async_dispatcher_connect(
@@ -1666,19 +1668,14 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
     def speaker_group_members(self) -> list[str] | None:
         """Return every speaker in this speaker group or pair, playing or not.
 
-        Unlike group_members, which only lists a group while it plays or is
-        paused, this lists a group's speakers at all times, so automations can
-        act on each speaker of an idle group, for example to change their
-        volumes one by one. A stereo/subwoofer pair inside a group is listed
-        as its speakers, not as the pair. Speakers without an enabled entity
-        are left out.
+        A pair inside a group is listed as its speakers. Speakers without an
+        enabled entity are left out.
         """
         if not self.hass or not self._cluster_members:
             return None
-        account_data = get_account(
-            self.hass, self._login.email, getattr(self._login, "url", None)
-        )
-        players = safe_get(account_data, ["entities", "media_player"], {})
+        if (account := self._account_record()) is None:
+            return None
+        players = safe_get(account, ["entities", "media_player"], {})
         members: list[str] = []
         visited = {self.device_serial_number}
         pending = list(self._cluster_members)

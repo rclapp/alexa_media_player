@@ -5,12 +5,14 @@ clusterMembers. Without group_members, a frontend shows the group and every
 member as separate players, all playing the same song.
 """
 
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.components.media_player import ATTR_GROUP_MEMBERS
 import pytest
 from runtime_test_helpers import install_account
 
+from custom_components.alexa_media import media_player as mp
 from custom_components.alexa_media.const import (
     ATTR_SPEAKER_GROUP_MEMBERS,
     DATA_ALEXAMEDIA,
@@ -338,7 +340,7 @@ def test_group_without_hass_has_no_group(pair):
     assert pair.group_members is None
 
 
-# speaker_group_members lists a group's speakers whether or not it is playing.
+PAIR_SPEAKERS = ["media_player.echo", "media_player.echo_sub"]
 
 
 @pytest.mark.usefixtures("speaker", "sub")
@@ -347,7 +349,7 @@ def test_speaker_group_members_lists_pair_speakers_in_any_state(pair, state):
     """A pair lists its speakers while idle, playing or paused."""
     pair._media_player_state = state
 
-    assert pair.speaker_group_members == ["media_player.echo", "media_player.echo_sub"]
+    assert pair.speaker_group_members == PAIR_SPEAKERS
 
 
 @pytest.mark.usefixtures("speaker", "sub")
@@ -357,10 +359,7 @@ def test_idle_group_reports_speaker_group_members_attribute(pair):
 
     attributes = pair.extra_state_attributes
     assert ATTR_GROUP_MEMBERS not in attributes
-    assert attributes[ATTR_SPEAKER_GROUP_MEMBERS] == [
-        "media_player.echo",
-        "media_player.echo_sub",
-    ]
+    assert attributes[ATTR_SPEAKER_GROUP_MEMBERS] == PAIR_SPEAKERS
 
 
 @pytest.mark.usefixtures("pair", "sub")
@@ -416,7 +415,7 @@ def test_speaker_group_members_survives_a_membership_loop(hass, pair):
     """A group that lists itself or repeats a member does not loop forever."""
     pair._cluster_members = [PAIR, SPEAKER, SPEAKER, SUB]
 
-    assert pair.speaker_group_members == ["media_player.echo", "media_player.echo_sub"]
+    assert pair.speaker_group_members == PAIR_SPEAKERS
 
 
 def test_speaker_group_members_follows_refreshed_membership(hass, pair, speaker):
@@ -426,7 +425,7 @@ def test_speaker_group_members_follows_refreshed_membership(hass, pair, speaker)
     _make_client(hass, SUB, "media_player.echo_sub", parent_clusters=[PAIR])
     pair._cluster_members = [SPEAKER, SUB]
 
-    assert pair.speaker_group_members == ["media_player.echo", "media_player.echo_sub"]
+    assert pair.speaker_group_members == PAIR_SPEAKERS
 
 
 @pytest.mark.usefixtures("sub")
@@ -470,3 +469,50 @@ def test_update_parent_groups_without_account(hass, pair, speaker):
     speaker._update_parent_groups()
 
     pair.schedule_update_ha_state.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("sub")
+async def test_renamed_speaker_stays_in_its_groups(hass, pair, speaker):
+    """Changing an entity ID removes and re-adds the same entity object."""
+    everywhere = _make_multiroom(hass, pair)
+    speaker.refresh = AsyncMock()
+    speaker._listener = MagicMock()
+    await speaker.async_will_remove_from_hass()
+    assert pair.speaker_group_members == ["media_player.echo_sub"]
+
+    speaker.entity_id = "media_player.renamed_echo"
+    for group in (pair, everywhere):
+        group.schedule_update_ha_state.reset_mock()
+    with patch.object(mp, "async_dispatcher_connect", return_value=MagicMock()):
+        await speaker.async_added_to_hass()
+
+    pair.schedule_update_ha_state.assert_called_once_with()
+    everywhere.schedule_update_ha_state.assert_called_once_with()
+    assert pair.speaker_group_members == [
+        "media_player.renamed_echo",
+        "media_player.echo_sub",
+    ]
+    assert "media_player.renamed_echo" in everywhere.speaker_group_members
+
+
+@pytest.mark.usefixtures("speaker", "sub")
+def test_speaker_group_members_uses_the_owning_entry(hass, pair):
+    """A login whose email changed still finds its config entry's speakers."""
+    entry = MagicMock()
+    account = get_account(hass, EMAIL)
+    pair.platform = SimpleNamespace(config_entry=entry)
+    pair._login.email = "changed@example.com"
+
+    with patch.object(mp, "get_account_for_entry_or_email", return_value=account):
+        assert pair.speaker_group_members == PAIR_SPEAKERS
+
+
+@pytest.mark.usefixtures("speaker", "sub")
+def test_speaker_group_members_without_account(pair):
+    """Attributes can still be written after the account record is gone."""
+    pair._media_player_state = "IDLE"
+    pair._login.email = "gone@example.com"
+
+    assert pair.speaker_group_members is None
+    assert ATTR_SPEAKER_GROUP_MEMBERS not in pair.extra_state_attributes
