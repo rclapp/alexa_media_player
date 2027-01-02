@@ -136,12 +136,18 @@ class _PendingVolume:
     """A level that is still being sent or that no report has confirmed yet."""
 
     level: float
-    # Level and mute flag to return to if the command fails
+    # Mute flag sent along, if any, and the level a later unmute restores
+    muted: bool | None
+    saved: float | None
+    # What to return to if the command fails
     previous: float | None
+    previous_saved: float | None
     previous_muted: bool
     # Last report that disagreed, used if no confirmation comes
     reported: float | None = None
     cancel_timer: Callable[[], None] | None = None
+    # The command that took over from this one
+    newer: "_PendingVolume | None" = None
     # The command reached Amazon
     sent: bool = False
     # Reports are trusted again, though the command may still fail
@@ -1623,26 +1629,45 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             self.async_schedule_update_ha_state()
 
     async def _async_set_device_volume(
-        self, level: float, muted: bool | None = None
+        self, level: float, muted: bool | None = None, saved: float | None = None
     ) -> None:
-        """Show a level, and a mute flag if given, and send it to the device."""
+        """Show a level and send it to the device.
+
+        muted and saved replace the mute flag and the level to restore on
+        unmute, and are taken back with the level if the command fails.
+        """
         previous = self._media_vol_level
         previous_muted = self._media_is_muted
-        if replaced := self._pending_volume:
-            # Its level and mute flag may never apply, so skip past them
-            previous = (
-                replaced.previous if replaced.reported is None else replaced.reported
-            )
-            previous_muted = replaced.previous_muted
+        previous_saved = self._saved_volume
+        replaced = self._pending_volume
+        if replaced:
+            if not replaced.sent:
+                # What it changed may never apply, so skip past it
+                previous = replaced.previous
+                previous_muted = replaced.previous_muted
+                previous_saved = replaced.previous_saved
+            if replaced.reported is not None:
+                previous = replaced.reported
         if muted is not None:
             self._media_is_muted = muted
+        if saved is not None:
+            self._saved_volume = saved
         self._clear_pending_volume()
         if not self.hass:
             await self.alexa_api.set_volume(level)
             self._show_volume(level)
             return
 
-        pending = _PendingVolume(level, previous, previous_muted)
+        pending = _PendingVolume(
+            level=level,
+            muted=muted,
+            saved=self._saved_volume,
+            previous=previous,
+            previous_muted=previous_muted,
+            previous_saved=previous_saved,
+        )
+        if replaced:
+            replaced.newer = pending
         self._pending_volume = pending
 
         @callback
@@ -1679,13 +1704,25 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             if self._pending_volume is pending:
                 self._clear_pending_volume()
                 self._media_is_muted = pending.previous_muted
+                self._saved_volume = pending.previous_saved
                 self._show_volume(
                     pending.previous if pending.reported is None else pending.reported
                 )
             raise
         pending.sent = True
-        if pending.expired and self._pending_volume is pending:
-            self._clear_pending_volume()
+        if self._pending_volume is pending:
+            if pending.expired:
+                self._clear_pending_volume()
+            return
+        newest = pending
+        while newest.newer:
+            newest = newest.newer
+        if self._pending_volume is newest:
+            # The device has this level now, so a newer failure returns to it
+            newest.previous = pending.level
+            newest.previous_saved = pending.saved
+            if pending.muted is not None:
+                newest.previous_muted = pending.muted
 
     @property
     def available(self):
@@ -2100,12 +2137,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         _LOGGER.debug("Saving previous volume level: %s", self.volume_level)
         self._previous_volume = self.volume_level
 
-        if volume == 0:
-            # Unmuting must not bring back the level an earlier mute saved
-            self._saved_volume = 0
+        # Unmuting must not bring back the level a mute before a 0 saved, nor
+        # that 0 once another level is set
+        saved = volume if 0 in (volume, self._saved_volume) else None
 
         # Change the volume level on the device
-        await self._async_set_device_volume(volume)
+        await self._async_set_device_volume(volume, saved=saved)
 
         # Let http2push update the new volume level
         if not is_http2_enabled(

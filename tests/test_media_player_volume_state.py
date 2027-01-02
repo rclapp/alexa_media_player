@@ -521,3 +521,113 @@ async def test_our_own_mute_flag_is_not_a_report(player):
 
     assert client.volume_level == pytest.approx(0.30)
     assert client.is_volume_muted is False
+
+
+class TwoCommands:
+    """Volume commands that each end on their own, in any order."""
+
+    def __init__(self, player) -> None:
+        self.ends = {}
+        player.client.alexa_api.set_volume.side_effect = self.send
+
+    async def send(self, level) -> None:
+        self.ends[level] = asyncio.get_running_loop().create_future()
+        await self.ends[level]
+
+    async def end(self, level, error: Exception | None = None) -> None:
+        """Finish the command for a level, and let the client handle it."""
+        if error:
+            self.ends[level].set_exception(error)
+        else:
+            self.ends[level].set_result(None)
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_ends_early", [True, False])
+async def test_failure_returns_to_an_earlier_command_that_worked(
+    player, first_ends_early
+):
+    """The device is at the first level, also if that is known only later."""
+    client = player.client
+    commands = TwoCommands(player)
+    await client.async_set_volume_level(0.40)
+    await asyncio.sleep(0)
+    if first_ends_early:
+        await commands.end(0.40)
+    await client.async_set_volume_level(0.50)
+    await asyncio.sleep(0)
+    if not first_ends_early:
+        await commands.end(0.40)
+    assert client.volume_level == pytest.approx(0.50)
+
+    await commands.end(0.50, RuntimeError("failed"))
+    assert client.volume_level == pytest.approx(0.40)
+    await player.drain()
+
+
+@pytest.mark.asyncio
+async def test_failure_returns_to_an_earlier_mute_that_worked(player):
+    """The mute flag and the level to restore belong to the level."""
+    client = player.client
+    commands = TwoCommands(player)
+    await client.async_mute_volume(True)
+    await asyncio.sleep(0)
+    await client.async_mute_volume(False)
+    await asyncio.sleep(0)
+    await commands.end(0)
+    await commands.end(0.30, RuntimeError("failed"))
+
+    assert client.volume_level == 0
+    assert client.is_volume_muted is True
+    assert client._saved_volume == pytest.approx(0.30)
+    await player.drain()
+
+
+@pytest.mark.asyncio
+async def test_late_success_does_not_outdate_a_newer_report(player):
+    """A report between two commands is newer than the first command."""
+    client = player.client
+    commands = TwoCommands(player)
+    await client.async_set_volume_level(0.40)
+    await asyncio.sleep(0)
+    _expire_while_sending(player)
+    await client._handle_event(_volume_push(55))
+    await client.async_set_volume_level(0.60)
+    await asyncio.sleep(0)
+    await commands.end(0.40)
+    await commands.end(0.60, RuntimeError("failed"))
+
+    assert client.volume_level == pytest.approx(0.55)
+    await player.drain()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then_mute", [True, False])
+async def test_failed_zero_keeps_the_level_to_restore(player, then_mute):
+    """A zero the device never got must not make the next unmute silent."""
+    client = player.client
+    await player.mute(True)
+    await player.mute(False)
+    await client._handle_event(_volume_push(30))
+    client.alexa_api.set_volume.side_effect = RuntimeError("failed")
+    await client.async_set_volume_level(0)
+    if then_mute:
+        await client.async_mute_volume(True)
+    await player.drain()
+    assert client.volume_level == pytest.approx(0.30)
+
+    client.alexa_api.set_volume.side_effect = None
+    await player.mute(False)
+    client.alexa_api.set_volume.assert_awaited_with(pytest.approx(0.30))
+
+
+@pytest.mark.asyncio
+async def test_unmute_after_zero_and_a_new_level_is_not_silent(player):
+    """The zero stops being the level to restore once another is set."""
+    client = player.client
+    await player.set_volume(0)
+    await player.set_volume(0.40)
+    await player.mute(False)
+    client.alexa_api.set_volume.assert_awaited_with(pytest.approx(0.40))
