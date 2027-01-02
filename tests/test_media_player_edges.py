@@ -1102,6 +1102,7 @@ async def test_handle_event_parent_state_sets_and_clears_playing_parent():
     assert client._player_info["volume"] == {
         "muted": True,
         "volume": 0.25,
+        "_local": True,
     }
     assert client.supported_features == SUPPORT_ALEXA
     assert send.call_count == 1

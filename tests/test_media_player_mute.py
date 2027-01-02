@@ -24,12 +24,7 @@ def _make_client(*, volume_level: float | None = 0.35, with_hass: bool = False):
     if with_hass:
         client.hass = MagicMock()
         install_account(client.hass, "test@example.com", {"login_obj": login})
-
-        def _consume_coro(coro):
-            coro.close()
-            return MagicMock()
-
-        client.hass.async_create_task = MagicMock(side_effect=_consume_coro)
+        client.async_schedule_update_ha_state = MagicMock()
     return client
 
 
@@ -65,11 +60,14 @@ async def test_unmute_without_saved_volume_schedules_default_when_hass_set(caplo
             "custom_components.alexa_media.media_player.is_http2_enabled",
             return_value=True,
         ),
+        patch("custom_components.alexa_media.media_player.async_call_later"),
     ):
         await client.async_mute_volume(False)
 
     client.hass.async_create_task.assert_called_once()
-    client.alexa_api.set_volume.assert_called_once_with(0.5)
+    client.alexa_api.set_volume.assert_not_called()
+    await client.hass.async_create_task.call_args.args[0]
+    client.alexa_api.set_volume.assert_awaited_once_with(0.5)
 
 
 @pytest.mark.asyncio
