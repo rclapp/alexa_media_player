@@ -370,3 +370,154 @@ async def test_no_state_write_without_hass(player):
     assert client.volume_level == pytest.approx(0.5)
     client.async_schedule_update_ha_state.assert_not_called()
     assert not player.timers
+
+
+@pytest.mark.asyncio
+async def test_failed_mutes_in_a_row_return_to_the_reported_mute_flag(player):
+    """The second mute must not take the first one's flag as the real one."""
+    client = player.client
+    client.alexa_api.set_volume.side_effect = RuntimeError("failed")
+    await client.async_mute_volume(True)
+    await client.async_mute_volume(True)
+    await player.drain()
+
+    assert client.volume_level == pytest.approx(0.30)
+    assert client.is_volume_muted is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["push", "poll"])
+async def test_failed_command_keeps_a_mute_flag_reported_meanwhile(player, source):
+    """A flag the device reported during the wait is newer than the old one."""
+    client = player.client
+    client._session = {"volume": {"volume": 30, "muted": False}}
+    client.alexa_api.set_volume.side_effect = RuntimeError("failed")
+    await client.async_set_volume_level(0.40)
+    if source == "push":
+        await client._handle_event(_volume_push(30, isMuted=True))
+    else:
+        client._set_attrs({"volume": {"volume": 30, "muted": True}})
+    await player.drain()
+
+    assert client.volume_level == pytest.approx(0.30)
+    assert client.is_volume_muted is True
+
+
+class SlowCommand:
+    """A volume command that ends only when told to."""
+
+    def __init__(self, player) -> None:
+        self.release = asyncio.Event()
+        self.error: Exception | None = None
+        player.client.alexa_api.set_volume.side_effect = self.send
+
+    async def send(self, _level) -> None:
+        await self.release.wait()
+        if self.error:
+            raise self.error
+
+
+def _expire_while_sending(player) -> None:
+    """End the wait of the last command without waiting for its send."""
+    player.timers[-1][1](None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("push", [True, False])
+async def test_command_failing_after_the_wait_is_rolled_back(player):
+    """A slow failure must not leave a level the device never got."""
+    client = player.client
+    command = SlowCommand(player)
+    command.error = RuntimeError("failed")
+    await client.async_set_volume_level(0.40)
+    await asyncio.sleep(0)
+    _expire_while_sending(player)
+    assert client.volume_level == pytest.approx(0.40)
+
+    command.release.set()
+    await player.drain()
+
+    assert client.volume_level == pytest.approx(0.30)
+    assert client._pending_volume is None
+
+
+@pytest.mark.asyncio
+async def test_late_failure_keeps_a_newer_report(player):
+    """A report applied after the wait is newer than the failed command."""
+    client = player.client
+    command = SlowCommand(player)
+    command.error = RuntimeError("failed")
+    await client.async_set_volume_level(0.40)
+    await asyncio.sleep(0)
+    _expire_while_sending(player)
+    await client._handle_event(_volume_push(55))
+    assert client.volume_level == pytest.approx(0.55)
+
+    command.release.set()
+    await player.drain()
+    assert client.volume_level == pytest.approx(0.55)
+
+
+@pytest.mark.asyncio
+async def test_late_failure_after_removal_writes_nothing(player):
+    """A command that outlives its entity does not write its state."""
+    client = player.client
+    client._listener = MagicMock()
+    command = SlowCommand(player)
+    command.error = RuntimeError("failed")
+    await client.async_set_volume_level(0.40)
+    await asyncio.sleep(0)
+    _expire_while_sending(player)
+    await client.async_will_remove_from_hass()
+    client.async_schedule_update_ha_state.reset_mock()
+
+    command.release.set()
+    await player.drain()
+    client.async_schedule_update_ha_state.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_slow_command_that_succeeds_ends_the_wait(player):
+    """The level a slow command did set is the one to return to later."""
+    client = player.client
+    command = SlowCommand(player)
+    await client.async_set_volume_level(0.40)
+    await asyncio.sleep(0)
+    _expire_while_sending(player)
+    command.release.set()
+    await player.drain()
+    assert client.volume_level == pytest.approx(0.40)
+    assert client._pending_volume is None
+
+    client.alexa_api.set_volume.side_effect = RuntimeError("failed")
+    await player.set_volume(0.50)
+    assert client.volume_level == pytest.approx(0.40)
+
+
+@pytest.mark.asyncio
+async def test_unmute_after_setting_zero_stays_at_zero(player):
+    """Setting 0 replaces the level an earlier mute saved."""
+    client = player.client
+    await player.mute(True)
+    await player.mute(False)
+    await player.set_volume(0)
+    await player.mute(True)
+    await player.mute(False)
+
+    client.alexa_api.set_volume.assert_awaited_with(0)
+    assert client.volume_level == 0
+
+
+@pytest.mark.asyncio
+async def test_our_own_mute_flag_is_not_a_report(player):
+    """Reading back the session we filled in must not hide the real flag."""
+    client = player.client
+    client._session = {"volume": {"volume": 30, "muted": False}}
+    client.alexa_api.set_volume.side_effect = RuntimeError("failed")
+    await client.async_mute_volume(True)
+    client._set_attrs(client._session)
+    assert client.is_volume_muted is True
+    await player.drain()
+
+    assert client.volume_level == pytest.approx(0.30)
+    assert client.is_volume_muted is False
