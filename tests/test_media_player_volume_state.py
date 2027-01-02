@@ -631,3 +631,44 @@ async def test_unmute_after_zero_and_a_new_level_is_not_silent(player):
     await player.set_volume(0.40)
     await player.mute(False)
     client.alexa_api.set_volume.assert_awaited_with(pytest.approx(0.40))
+
+
+@pytest.mark.asyncio
+async def test_late_mute_does_not_outdate_a_reported_mute_flag(player):
+    """A flag reported after the newer command is newer than the first one."""
+    client = player.client
+    client._session = {"volume": {"volume": 30, "muted": False}}
+    commands = TwoCommands(player)
+    await client.async_mute_volume(True)
+    await asyncio.sleep(0)
+    await client.async_mute_volume(False)
+    await asyncio.sleep(0)
+    await client._handle_event(_volume_push(20))
+    await commands.end(0)
+    await commands.end(0.30, RuntimeError("failed"))
+
+    assert client.volume_level == pytest.approx(0.20)
+    assert client.is_volume_muted is False
+    await player.drain()
+
+
+@pytest.mark.asyncio
+async def test_late_success_does_not_outdate_a_report_two_commands_on(player):
+    """A report held by a command in between counts for the newest one."""
+    client = player.client
+    client._session = {"volume": {"volume": 30, "muted": False}}
+    commands = TwoCommands(player)
+    await client.async_mute_volume(True)
+    await asyncio.sleep(0)
+    await client.async_set_volume_level(0.50)
+    await asyncio.sleep(0)
+    await client._handle_event(_volume_push(20))
+    await client.async_set_volume_level(0.60)
+    await asyncio.sleep(0)
+    await commands.end(0)
+    await commands.end(0.60, RuntimeError("failed"))
+
+    assert client.volume_level == pytest.approx(0.20)
+    assert client.is_volume_muted is False
+    await commands.end(0.50)
+    await player.drain()

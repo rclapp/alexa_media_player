@@ -145,6 +145,8 @@ class _PendingVolume:
     previous_muted: bool
     # Last report that disagreed, used if no confirmation comes
     reported: float | None = None
+    # A mute flag was reported too, and is kept as previous_muted
+    muted_reported: bool = False
     cancel_timer: Callable[[], None] | None = None
     # The command that took over from this one
     newer: "_PendingVolume | None" = None
@@ -1608,6 +1610,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._media_is_muted = muted
         if self._pending_volume:
             self._pending_volume.previous_muted = muted
+            self._pending_volume.muted_reported = True
 
     def _clear_pending_volume(self) -> None:
         """Stop waiting for the level we set to be confirmed."""
@@ -1714,14 +1717,19 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             if pending.expired:
                 self._clear_pending_volume()
             return
+        # Reports that came during a newer command are newer than this one
         newest = pending
+        reported = muted_reported = False
         while newest.newer:
             newest = newest.newer
+            reported |= newest.reported is not None
+            muted_reported |= newest.muted_reported
         if self._pending_volume is newest:
             # The device has this level now, so a newer failure returns to it
-            newest.previous = pending.level
             newest.previous_saved = pending.saved
-            if pending.muted is not None:
+            if not reported:
+                newest.previous = pending.level
+            if pending.muted is not None and not muted_reported:
                 newest.previous_muted = pending.muted
 
     @property
